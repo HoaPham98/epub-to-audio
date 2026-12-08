@@ -39,29 +39,44 @@
         this.ctx = null;
         this.gainNode = null;
         this.nextStartTime = 0;
-        this.sources = [];
+        this.activeSources = [];
+        this.queue = [];
         this.isPlaying = false;
+        this.playbackRate = 1.0;
         this.sampleRate = 48000;
+
+        // Content seconds tracking (unscaled 1.0x timebase)
+        this.accumulatedContentSeconds = 0.0;
+        this.anchorCtxTime = 0.0;
+        this.bufferedContentSeconds = 0.0;
+
+        this.schedulerTimer = null;
+
+        // Hook surface for MediaSession and HTMLMediaElement bridge (D15)
+        this.onPlaybackStateChanged = null;
+        this.onSeek = null;
+        this.onChunkChange = null;
       }
 
-      ensureContext() {
+      ensureContext(autoResume = true) {
         if (!this.ctx) {
           const AudioCtx = window.AudioContext || window.webkitAudioContext;
           this.ctx = new AudioCtx();
           this.gainNode = this.ctx.createGain();
           this.gainNode.connect(this.ctx.destination);
+          this.anchorCtxTime = this.ctx.currentTime;
           console.log('[WebAudioEngine] AudioContext created at rate:', this.ctx.sampleRate, 'state:', this.ctx.state);
         }
-        if (this.ctx.state === 'suspended') {
+        if (autoResume && this.ctx.state === 'suspended') {
           this.ctx.resume().then(() => {
             console.log('[WebAudioEngine] AudioContext resumed, state:', this.ctx.state);
           });
         }
       }
 
-      queuePCMChunk(pcmBytes, sampleRate) {
+      appendPCMChunk(pcmBytes, sampleRate) {
         if (!pcmBytes || pcmBytes.length < 2) return;
-        this.ensureContext();
+        this.ensureContext(false); // Do NOT auto-resume AudioContext during background pre-buffering (D8)
         const rate = sampleRate || this.sampleRate || 48000;
         this.sampleRate = rate;
 
@@ -89,62 +104,154 @@
         const buffer = this.ctx.createBuffer(1, float32.length, rate);
         buffer.getChannelData(0).set(float32);
 
-        const source = this.ctx.createBufferSource();
-        source.buffer = buffer;
-        source.connect(this.gainNode);
+        this.queue.push({ buffer: buffer, duration: buffer.duration });
+        this.bufferedContentSeconds += buffer.duration;
 
-        const now = this.ctx.currentTime;
-        if (this.nextStartTime < now) {
-          this.nextStartTime = now + 0.03;
+        if (this.isPlaying) {
+          this._scheduleLookahead();
         }
+      }
 
-        source.start(this.nextStartTime);
-        this.nextStartTime += buffer.duration;
-        this.sources.push(source);
-        this.isPlaying = true;
-        console.log('[WebAudioEngine] Queued chunk: duration=' + buffer.duration.toFixed(2) + 's, nextStart=' + this.nextStartTime.toFixed(2) + 's, activeSources=' + this.sources.length);
+      queuePCMChunk(pcmBytes, sampleRate) {
+        this.appendPCMChunk(pcmBytes, sampleRate);
+      }
 
-        source.onended = () => {
-          const idx = this.sources.indexOf(source);
-          if (idx !== -1) this.sources.splice(idx, 1);
-          if (this.sources.length === 0 && this.ctx.currentTime >= this.nextStartTime) {
-            this.isPlaying = false;
-            console.log('[WebAudioEngine] All queued audio ended');
-            if (typeof window._onWebAudioEnded === 'function') {
-              try { window._onWebAudioEnded(); } catch (e) { console.error(e); }
-            }
+      _startScheduler() {
+        if (this.schedulerTimer) return;
+        this.schedulerTimer = setInterval(() => {
+          if (this.isPlaying) {
+            this._scheduleLookahead();
           }
-        };
+        }, 50);
+      }
+
+      _stopScheduler() {
+        if (this.schedulerTimer) {
+          clearInterval(this.schedulerTimer);
+          this.schedulerTimer = null;
+        }
+      }
+
+      _scheduleLookahead() {
+        if (!this.ctx || !this.isPlaying) return;
+        const LOOKAHEAD_WINDOW = 0.200; // 200ms lookahead window
+        const now = this.ctx.currentTime;
+
+        while (this.queue.length > 0 && this.nextStartTime < now + LOOKAHEAD_WINDOW) {
+          const item = this.queue.shift();
+          const source = this.ctx.createBufferSource();
+          source.buffer = item.buffer;
+          source.playbackRate.value = this.playbackRate;
+          source.connect(this.gainNode);
+
+          if (this.nextStartTime < now) {
+            this.nextStartTime = now + 0.01;
+          }
+
+          source.start(this.nextStartTime);
+          const scaledDuration = item.duration / this.playbackRate;
+          this.nextStartTime += scaledDuration;
+
+          const sourceObj = { source: source, duration: item.duration, endTime: this.nextStartTime };
+          this.activeSources.push(sourceObj);
+
+          source.onended = () => {
+            const idx = this.activeSources.indexOf(sourceObj);
+            if (idx !== -1) this.activeSources.splice(idx, 1);
+            if (this.activeSources.length === 0 && this.queue.length === 0 && this.ctx.currentTime >= this.nextStartTime) {
+              console.log('[WebAudioEngine] All queued audio ended');
+              if (typeof window._onWebAudioEnded === 'function') {
+                try { window._onWebAudioEnded(); } catch (e) { console.error(e); }
+              }
+            }
+          };
+        }
       }
 
       play() {
-        this.ensureContext();
-        this.isPlaying = true;
-        console.log('[WebAudioEngine] Play called, ctxState:', this.ctx?.state);
+        this.ensureContext(true);
+        if (!this.isPlaying) {
+          this.isPlaying = true;
+          this.anchorCtxTime = this.ctx.currentTime;
+          this._startScheduler();
+          this._scheduleLookahead();
+          if (this.onPlaybackStateChanged) this.onPlaybackStateChanged('playing');
+        }
       }
 
       pause() {
-        if (this.ctx) {
+        if (this.ctx && this.isPlaying) {
+          this.accumulatedContentSeconds += (this.ctx.currentTime - this.anchorCtxTime) * this.playbackRate;
+          this.anchorCtxTime = this.ctx.currentTime;
           this.ctx.suspend();
         }
         this.isPlaying = false;
-        console.log('[WebAudioEngine] Pause called');
+        this._stopScheduler();
+        if (this.onPlaybackStateChanged) this.onPlaybackStateChanged('paused');
       }
 
       stop() {
-        for (const src of this.sources) {
-          try { src.stop(); } catch (e) {}
-        }
-        this.sources = [];
-        this.nextStartTime = 0;
+        this.clearAndReset();
         this.isPlaying = false;
-        console.log('[WebAudioEngine] Stop called');
+        this._stopScheduler();
+        if (this.onPlaybackStateChanged) this.onPlaybackStateChanged('idle');
+      }
+
+      clearAndReset() {
+        for (const s of this.activeSources) {
+          try { s.source.stop(); } catch (e) {}
+        }
+        this.activeSources = [];
+        this.queue = [];
+        this.nextStartTime = 0;
+        this.accumulatedContentSeconds = 0.0;
+        this.bufferedContentSeconds = 0.0;
+        if (this.ctx) {
+          this.anchorCtxTime = this.ctx.currentTime;
+        }
+      }
+
+      setPlaybackRate(speed) {
+        if (speed <= 0) return;
+        if (this.ctx && this.isPlaying) {
+          const now = this.ctx.currentTime;
+          this.accumulatedContentSeconds += (now - this.anchorCtxTime) * this.playbackRate;
+          this.anchorCtxTime = now;
+
+          // Update active buffer nodes immediately
+          for (const s of this.activeSources) {
+            try {
+              s.source.playbackRate.setValueAtTime(speed, now);
+            } catch (e) {}
+          }
+
+          // Rescale timeline position of next scheduled start
+          if (this.nextStartTime > now) {
+            const remaining = this.nextStartTime - now;
+            this.nextStartTime = now + remaining * (this.playbackRate / speed);
+          }
+        }
+        this.playbackRate = speed;
       }
 
       setVolume(val) {
         if (this.gainNode && this.ctx) {
           this.gainNode.gain.setValueAtTime(val, this.ctx.currentTime);
         }
+      }
+
+      getPlayedContentSeconds() {
+        if (!this.ctx || !this.isPlaying) return this.accumulatedContentSeconds;
+        const played = this.accumulatedContentSeconds + (this.ctx.currentTime - this.anchorCtxTime) * this.playbackRate;
+        return Math.min(this.bufferedContentSeconds, Math.max(0.0, played));
+      }
+
+      getBufferedContentSeconds() {
+        return this.bufferedContentSeconds;
+      }
+
+      getRunwayContentSeconds() {
+        return Math.max(0.0, this.getBufferedContentSeconds() - this.getPlayedContentSeconds());
       }
     }
 
@@ -156,11 +263,47 @@
     // Auto-resume AudioContext on first user interaction anywhere
     const unlockAudio = () => {
       if (window._webAudioEngine) {
-        window._webAudioEngine.ensureContext();
+        window._webAudioEngine.ensureContext(true);
       }
     };
     window.addEventListener('pointerdown', unlockAudio, { passive: true });
     window.addEventListener('click', unlockAudio, { passive: true });
+
+    // PWA Install prompt handling
+    window._deferredPwaPrompt = null;
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      window._deferredPwaPrompt = e;
+      if (typeof window._onPwaInstallAvailable === 'function') {
+        try { window._onPwaInstallAvailable(); } catch (_) {}
+      }
+    });
+
+    window.promptPwaInstall = async function() {
+      if (!window._deferredPwaPrompt) return false;
+      window._deferredPwaPrompt.prompt();
+      const choice = await window._deferredPwaPrompt.userChoice;
+      window._deferredPwaPrompt = null;
+      return choice.outcome === 'accepted';
+    };
+
+    // Drag & drop EPUB file on browser window
+    window.addEventListener('dragover', (e) => e.preventDefault());
+    window.addEventListener('drop', (e) => {
+      e.preventDefault();
+      if (!e.dataTransfer || !e.dataTransfer.files || e.dataTransfer.files.length === 0) return;
+      const file = e.dataTransfer.files[0];
+      if (file.name.toLowerCase().endsWith('.epub')) {
+        const reader = new FileReader();
+        reader.onload = function(evt) {
+          const uint8 = new Uint8Array(evt.target.result);
+          if (typeof window._onEpubDropped === 'function') {
+            try { window._onEpubDropped(file.name, uint8); } catch (err) { console.error(err); }
+          }
+        };
+        reader.readAsArrayBuffer(file);
+      }
+    });
   </script>
 </head>
 <body>

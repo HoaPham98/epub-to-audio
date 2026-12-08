@@ -13,6 +13,7 @@ class DesktopShortcutsWrapper extends StatefulWidget {
   final VoidCallback? onSpeedUp;
   final VoidCallback? onNextChunk;
   final VoidCallback? onPrevChunk;
+  final VoidCallback? onHelp;
   final bool isEnabled;
 
   const DesktopShortcutsWrapper({
@@ -28,6 +29,7 @@ class DesktopShortcutsWrapper extends StatefulWidget {
     this.onSpeedUp,
     this.onNextChunk,
     this.onPrevChunk,
+    this.onHelp,
     this.isEnabled = true,
   });
 
@@ -125,6 +127,13 @@ class _DesktopShortcutsWrapperState extends State<DesktopShortcutsWrapper> {
 
     if (key == LogicalKeyboardKey.pageUp || key == LogicalKeyboardKey.keyP) {
       widget.onPrevChunk?.call();
+      return KeyEventResult.handled;
+    }
+
+    if (key == LogicalKeyboardKey.f1 ||
+        key == LogicalKeyboardKey.question ||
+        (key == LogicalKeyboardKey.slash && HardwareKeyboard.instance.isShiftPressed)) {
+      widget.onHelp?.call();
       return KeyEventResult.handled;
     }
 

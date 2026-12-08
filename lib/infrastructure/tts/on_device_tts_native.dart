@@ -32,14 +32,22 @@ class OnDeviceVieNeuTTSClient implements ITTSStreamingService {
 
     final stream = VieneuTts.stream(text: text, options: options);
     final chunks = await stream.toList();
-    for (int i = 0; i < chunks.length; i++) {
-      yield AudioChunk(
-        pcmBuffer: chunks[i],
-        sampleRate: effectiveSampleRate,
-        channels: 1,
-        isLast: i == chunks.length - 1,
-      );
+    if (chunks.isEmpty) return;
+
+    final totalLen = chunks.fold<int>(0, (sum, c) => sum + c.length);
+    final fullPcm = Uint8List(totalLen);
+    int offset = 0;
+    for (final c in chunks) {
+      fullPcm.setRange(offset, offset + c.length, c);
+      offset += c.length;
     }
+
+    yield AudioChunk(
+      pcmBuffer: fullPcm,
+      sampleRate: effectiveSampleRate,
+      channels: 1,
+      isLast: true,
+    );
   }
 
   @override

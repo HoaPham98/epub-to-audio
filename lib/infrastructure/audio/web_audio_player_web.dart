@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:js_interop';
 import 'package:flutter/foundation.dart';
 import '../../domain/domain.dart';
-import 'audio_timeline_tracker.dart';
 
 @JS('_webAudioEngine')
 external JSObject? get _webAudioEngine;
@@ -11,24 +10,25 @@ external JSObject? get _webAudioEngine;
 external void _registerWebAudioEndedCallback(JSFunction fn);
 
 extension WebAudioEngineMethods on JSObject {
+  external void appendPCMChunk(JSUint8Array pcmBytes, int sampleRate);
   external void queuePCMChunk(JSUint8Array pcmBytes, int sampleRate);
   external void play();
   external void pause();
   external void stop();
+  external void clearAndReset();
+  external void setPlaybackRate(double speed);
   external void setVolume(double volume);
+  external double getPlayedContentSeconds();
+  external double getBufferedContentSeconds();
+  external double getRunwayContentSeconds();
 }
 
-class WebAudioStreamPlayerAdapter implements IAudioStreamPlayer {
-  final AudioTimelineTracker _timeline = AudioTimelineTracker();
-  final Map<int, ChunkStatus> _chunkStatuses = {};
-  final StreamController<PlaybackProgress> _progressController =
-      StreamController<PlaybackProgress>.broadcast();
+class WebAudioStreamPlayerAdapter implements IAudioQueuePlayer {
+  final StreamController<PlayerEvent> _eventsController =
+      StreamController<PlayerEvent>.broadcast();
 
-  int _currentChapterIndex = 0;
-  int _currentChunkIndex = 0;
-  double _currentTime = 0.0;
-  bool _isPlaying = false;
-  bool _isLoading = false;
+  double _bufferedSeconds = 0.0;
+  double _playedSeconds = 0.0;
   double _speed = 1.0;
   double _volume = 1.0;
   Timer? _ticker;
@@ -48,13 +48,9 @@ class WebAudioStreamPlayerAdapter implements IAudioStreamPlayer {
   WebAudioStreamPlayerAdapter() {
     try {
       _registerWebAudioEndedCallback(() {
-        if (_isPlaying) {
-          debugPrint('[WebAudioStreamPlayer] JS audio ended callback fired');
-          _currentTime = _timeline.totalDuration;
-          _isPlaying = false;
-          _ticker?.cancel();
-          _emitProgress();
-        }
+        debugPrint('[WebAudioStreamPlayer] JS audio ended callback fired');
+        _ticker?.cancel();
+        _eventsController.add(const PlaybackFinished());
       }.toJS);
     } catch (e) {
       debugPrint('[WebAudioStreamPlayer] error registering ended callback: $e');
@@ -62,214 +58,163 @@ class WebAudioStreamPlayerAdapter implements IAudioStreamPlayer {
   }
 
   @override
-  Stream<PlaybackProgress> get progressStream => _progressController.stream;
+  Stream<PlayerEvent> get events => _eventsController.stream;
 
   @override
-  PlaybackProgress get currentProgress => PlaybackProgress(
-        chapterIndex: _currentChapterIndex,
-        chunkIndex: _currentChunkIndex,
-        currentTime: _currentTime,
-        duration: _timeline.totalDuration,
-        isPlaying: _isPlaying,
-        isLoading: _isLoading,
-        autoNext: true,
-        chunkStatuses: Map.unmodifiable(_chunkStatuses),
-      );
-
-  void _emitProgress() {
-    if (!_progressController.isClosed) {
-      _progressController.add(currentProgress);
+  double get bufferedSeconds {
+    final engine = _webAudioEngine;
+    if (engine != null) {
+      try {
+        return engine.getBufferedContentSeconds();
+      } catch (_) {}
     }
+    return _bufferedSeconds;
   }
 
-  void _callEngineQueue(Uint8List pcm, int sampleRate) {
+  @override
+  double get playedSeconds {
+    final engine = _webAudioEngine;
+    if (engine != null) {
+      try {
+        return engine.getPlayedContentSeconds();
+      } catch (_) {}
+    }
+    return _playedSeconds;
+  }
+
+  @override
+  double get runwaySeconds {
+    final engine = _webAudioEngine;
+    if (engine != null) {
+      try {
+        return engine.getRunwayContentSeconds();
+      } catch (_) {}
+    }
+    return (bufferedSeconds - playedSeconds).clamp(0.0, double.infinity);
+  }
+
+  void _startTicker() {
+    _ticker?.cancel();
+    _ticker = Timer.periodic(const Duration(milliseconds: 100), (_) {
+      final played = playedSeconds;
+      final buffered = bufferedSeconds;
+      final runway = runwaySeconds;
+      _eventsController.add(PositionUpdate(
+        playedSeconds: played,
+        bufferedSeconds: buffered,
+      ));
+      if (runway < 2.0 && runway > 0) {
+        _eventsController.add(BufferLow(runwaySeconds: runway));
+      }
+    });
+  }
+
+  @override
+  Future<void> appendPcm(Uint8List pcm, {required int sampleRate}) async {
+    _bufferedSeconds += pcm.length / (sampleRate * 2.0);
     try {
       final engine = _webAudioEngine;
       if (engine != null) {
-        debugPrint('[WebAudioStreamPlayer] calling queuePCMChunk ${pcm.length} bytes @ $sampleRate Hz');
-        engine.queuePCMChunk(pcm.toJS, sampleRate);
-      } else {
-        debugPrint('[WebAudioStreamPlayer] _webAudioEngine is NULL!');
+        engine.appendPCMChunk(pcm.toJS, sampleRate);
       }
     } catch (e) {
-      debugPrint('[WebAudioStreamPlayer] error in queuePCMChunk: $e');
+      debugPrint('[WebAudioStreamPlayer] error in appendPcm: $e');
+      _eventsController.add(PlaybackError(message: e.toString()));
     }
   }
 
-  void _callEnginePlay() {
+  @override
+  Future<void> clearAndReset() async {
+    _ticker?.cancel();
+    _bufferedSeconds = 0.0;
+    _playedSeconds = 0.0;
+    try {
+      _webAudioEngine?.clearAndReset();
+    } catch (e) {
+      debugPrint('[WebAudioStreamPlayer] error in clearAndReset: $e');
+    }
+  }
+
+  @override
+  Future<void> play() async {
     try {
       _webAudioEngine?.play();
-      debugPrint('[WebAudioStreamPlayer] calling play()');
+      _startTicker();
     } catch (e) {
       debugPrint('[WebAudioStreamPlayer] error in play(): $e');
+      _eventsController.add(PlaybackError(message: e.toString()));
     }
   }
 
-  void _callEnginePause() {
+  @override
+  Future<void> pause() async {
     try {
+      _ticker?.cancel();
       _webAudioEngine?.pause();
-      debugPrint('[WebAudioStreamPlayer] calling pause()');
     } catch (e) {
       debugPrint('[WebAudioStreamPlayer] error in pause(): $e');
     }
   }
 
-  void _callEngineStop() {
+  @override
+  Future<void> stop() async {
     try {
+      _ticker?.cancel();
       _webAudioEngine?.stop();
-      debugPrint('[WebAudioStreamPlayer] calling stop()');
+      _bufferedSeconds = 0.0;
+      _playedSeconds = 0.0;
     } catch (e) {
       debugPrint('[WebAudioStreamPlayer] error in stop(): $e');
     }
   }
 
-  void _callEngineVolume(double vol) {
-    try {
-      _webAudioEngine?.setVolume(vol);
-    } catch (_) {}
-  }
-
-  void _startTicker() {
-    _ticker?.cancel();
-    const intervalMs = 100;
-    _ticker = Timer.periodic(const Duration(milliseconds: intervalMs), (timer) {
-      if (!_isPlaying) return;
-
-      final deltaSeconds = (intervalMs / 1000.0) * _speed;
-      _currentTime += deltaSeconds;
-
-      if (_currentTime >= _timeline.totalDuration && _timeline.totalDuration > 0) {
-        _currentTime = _timeline.totalDuration;
-        _isPlaying = false;
-        timer.cancel();
-        _emitProgress();
-        return;
-      }
-
-      final active = _timeline.findActiveChunk(_currentTime);
-      if (active != null) {
-        if (active.chapterIndex != _currentChapterIndex ||
-            active.chunkIndex != _currentChunkIndex) {
-          _currentChapterIndex = active.chapterIndex;
-          _currentChunkIndex = active.chunkIndex;
-          _chunkStatuses[_currentChunkIndex] = ChunkStatus.playing;
-        }
-      }
-
-      _emitProgress();
-    });
-  }
-
-  @override
-  Future<void> play() async {
-    _isPlaying = true;
-    _callEnginePlay();
-    _startTicker();
-    _emitProgress();
-  }
-
-  @override
-  Future<void> pause() async {
-    _isPlaying = false;
-    _callEnginePause();
-    _ticker?.cancel();
-    _emitProgress();
-  }
-
-  @override
-  Future<void> stop() async {
-    _isPlaying = false;
-    _currentTime = 0.0;
-    _callEngineStop();
-    _ticker?.cancel();
-    _emitProgress();
-  }
-
   @override
   Future<void> seek(double seconds) async {
-    final clamped = seconds.clamp(0.0, _timeline.totalDuration);
-    _currentTime = clamped;
-    final active = _timeline.findActiveChunk(_currentTime);
-    if (active != null) {
-      _currentChapterIndex = active.chapterIndex;
-      _currentChunkIndex = active.chunkIndex;
-    }
-    _emitProgress();
+    _playedSeconds = seconds;
   }
 
   @override
   Future<void> setSpeed(double speed) async {
     if (speed <= 0) return;
-    _timeline.rescaleSpeed(
-      oldSpeed: _speed,
-      newSpeed: speed,
-      currentTime: _currentTime,
-    );
     _speed = speed;
-    _emitProgress();
+    try {
+      _webAudioEngine?.setPlaybackRate(speed);
+    } catch (e) {
+      debugPrint('[WebAudioStreamPlayer] error in setSpeed: $e');
+    }
   }
 
   @override
   Future<void> setVolume(double volume) async {
     _volume = volume.clamp(0.0, 1.0);
-    _callEngineVolume(_volume);
+    try {
+      _webAudioEngine?.setVolume(_volume);
+    } catch (_) {}
   }
 
+  int _currentChapterIndex = 0;
+
   @override
-  Future<void> queueAudioChunk(
-    int chapterIndex,
-    int chunkIndex,
-    Uint8List audioBytes, {
-    bool isLastChunk = false,
-    ChunkMeta? meta,
-    int? sampleRate,
+  int get currentChapterIndex => _currentChapterIndex;
+
+  @override
+  Future<void> loadBookPlaylist(
+    EpubBook book, {
+    int initialChapterIndex = 0,
+    int initialChunkIndex = 0,
   }) async {
-    final isParagraph = meta?.isParagraphEnd ?? false;
-    final rawPcm = isWavBytes(audioBytes) ? wavToPcm(audioBytes) : audioBytes;
-
-    int rate = sampleRate ?? 24000;
-    if (isWavBytes(audioBytes) && audioBytes.length >= 28) {
-      rate = ByteData.sublistView(audioBytes, 24, 28).getUint32(0, Endian.little);
-    }
-
-    // 16-bit Mono (2 bytes per sample) -> rate * 2 bytes/sec
-    final audioSeconds = rawPcm.length / (rate * 2.0);
-
-    _timeline.enqueueChunk(
-      chapterIndex: chapterIndex,
-      chunkIndex: chunkIndex,
-      chunkAudioDuration: audioSeconds,
-      isParagraphEnd: isParagraph,
-    );
-
-    _callEngineQueue(rawPcm, rate);
-
-    _chunkStatuses[chunkIndex] = ChunkStatus.ready;
-    _emitProgress();
+    _currentChapterIndex = initialChapterIndex;
   }
 
   @override
-  Future<void> clearQueue() async {
-    _timeline.reset();
-    _chunkStatuses.clear();
-    _currentTime = 0.0;
-    _callEngineStop();
-    _emitProgress();
+  Future<void> skipToChapter(int chapterIndex) async {
+    _currentChapterIndex = chapterIndex;
   }
 
   @override
-  Future<void> setChunkStatus(
-    int chapterIndex,
-    int chunkIndex,
-    ChunkStatus status,
-  ) async {
-    _chunkStatuses[chunkIndex] = status;
-    if (status == ChunkStatus.loading) {
-      _isLoading = true;
-    } else if (status == ChunkStatus.playing || status == ChunkStatus.ready) {
-      _isLoading = false;
-    }
-    _emitProgress();
+  Future<void> seekRelative(double deltaSeconds) async {
+    final target = (playedSeconds + deltaSeconds).clamp(0.0, bufferedSeconds);
+    await seek(target);
   }
 
   @override
@@ -288,9 +233,11 @@ class WebAudioStreamPlayerAdapter implements IAudioStreamPlayer {
   @override
   Future<void> dispose() async {
     _ticker?.cancel();
-    _callEngineStop();
-    await _progressController.close();
+    try {
+      _webAudioEngine?.stop();
+    } catch (_) {}
+    await _eventsController.close();
   }
 }
 
-IAudioStreamPlayer createPlatformAudioPlayer() => WebAudioStreamPlayerAdapter();
+IAudioQueuePlayer createPlatformAudioPlayer() => WebAudioStreamPlayerAdapter();

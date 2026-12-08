@@ -1,5 +1,4 @@
 import 'dart:typed_data';
-import 'package:epub_to_audio/domain/domain.dart';
 import 'package:epub_to_audio/infrastructure/audio/audio_timeline_tracker.dart';
 import 'package:epub_to_audio/infrastructure/audio/native_audio_player_io.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -96,7 +95,7 @@ void main() {
     });
   });
 
-  group('NativeAudioStreamPlayerAdapter (State machine & Queueing)', () {
+  group('NativeAudioStreamPlayerAdapter (IAudioQueuePlayer Implementation)', () {
     late NativeAudioStreamPlayerAdapter player;
 
     setUp(() {
@@ -107,55 +106,31 @@ void main() {
       await player.dispose();
     });
 
-    test('initial state is idle and duration is zero', () {
-      final p = player.currentProgress;
-      expect(p.isPlaying, isFalse);
-      expect(p.currentTime, equals(0.0));
-      expect(p.duration, equals(0.0));
+    test('initial state is idle and buffer metrics are zero', () {
+      expect(player.playedSeconds, equals(0.0));
+      expect(player.bufferedSeconds, equals(0.0));
+      expect(player.runwaySeconds, equals(0.0));
     });
 
-    test('queueAudioChunk appends audio and updates progress status', () async {
+    test('appendPcm appends audio and updates buffered and runway seconds', () async {
       // 48,000 bytes = 1.0s at 24kHz Mono 16-bit
       final dummyPcm = Uint8List(48000);
 
-      await player.queueAudioChunk(
-        0,
-        0,
-        dummyPcm,
-        meta: const ChunkMeta(
-          chapterIndex: 0,
-          chunkIndex: 0,
-          charCount: 20,
-          isParagraphEnd: false,
-          estimatedDuration: 1.0,
-        ),
-      );
+      await player.appendPcm(dummyPcm, sampleRate: 24000);
 
-      final progress = player.currentProgress;
-      expect(progress.chunkStatuses[0], equals(ChunkStatus.ready));
-      // 1.0s audio + 0.25s sentence silence = 1.25s
-      expect(progress.duration, closeTo(1.25, 0.01));
+      expect(player.bufferedSeconds, closeTo(1.0, 0.01));
+      expect(player.runwaySeconds, closeTo(1.0, 0.01));
+      expect(player.playedSeconds, equals(0.0));
     });
 
-    test('play, pause, seek, setSpeed, and stop update player state', () async {
+    test('clearAndReset resets buffer metrics', () async {
       final dummyPcm = Uint8List(48000);
-      await player.queueAudioChunk(0, 0, dummyPcm);
+      await player.appendPcm(dummyPcm, sampleRate: 24000);
 
-      await player.play();
-      expect(player.currentProgress.isPlaying, isTrue);
-
-      await player.pause();
-      expect(player.currentProgress.isPlaying, isFalse);
-
-      await player.seek(0.5);
-      expect(player.currentProgress.currentTime, closeTo(0.5, 0.01));
-
-      await player.setSpeed(1.5);
-      expect(player.currentProgress.isPlaying, isFalse);
-
-      await player.stop();
-      expect(player.currentProgress.isPlaying, isFalse);
-      expect(player.currentProgress.currentTime, equals(0.0));
+      await player.clearAndReset();
+      expect(player.bufferedSeconds, equals(0.0));
+      expect(player.playedSeconds, equals(0.0));
+      expect(player.runwaySeconds, equals(0.0));
     });
   });
 }

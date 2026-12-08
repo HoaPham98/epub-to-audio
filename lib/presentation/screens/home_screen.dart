@@ -2,7 +2,7 @@ import 'dart:async';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart' show rootBundle, HapticFeedback;
 
 import '../../application/application.dart';
 import '../../domain/domain.dart';
@@ -19,7 +19,7 @@ class HomeScreen extends StatefulWidget {
   final IAudioCacheRepository? cacheRepository;
   final IEpubParser? epubParser;
   final IOfflineModelManager? modelManager;
-  final IAudioStreamPlayer? audioPlayer;
+  final IAudioQueuePlayer? audioPlayer;
   final ITTSStreamingService? ttsService;
 
   const HomeScreen({
@@ -41,37 +41,29 @@ class _HomeScreenState extends State<HomeScreen> {
   late final IAudioCacheRepository _cacheRepo;
   late final IEpubParser _parser;
   late final IOfflineModelManager _modelManager;
-  late final IAudioStreamPlayer _audioPlayer;
+  late final IAudioQueuePlayer _audioPlayer;
+  late final PlaybackOrchestrator _orchestrator;
 
   late final ParseAndLoadBookUseCase _loadBookUseCase;
   late final ManageAudioCacheUseCase _cacheUseCase;
   late final ManageOfflineModelUseCase _modelUseCase;
-  late final StreamAndPlayChunkUseCase _streamPlayUseCase;
-  late final SlidingWindowPrefetchUseCase _prefetchUseCase;
 
   EpubBook? _currentBook;
-  int _currentChapterIndex = 0;
-  int _currentChunkIndex = 0;
-  final Map<int, ChunkStatus> _chunkStatuses = {};
-  ({int chapterIndex, int chunkIndex})? _bufferingChunk;
+  PlaybackState _playbackState = PlaybackState.initial();
 
   TTSSettings _settings = const TTSSettings();
   bool _isSidebarOpen = true;
   bool _isLoading = false;
   bool _isParsing = false;
-  bool _isPlaying = false;
-  bool _autoNext = true;
-  bool _isAutoAdvancing = false;
-  bool _isUserPaused = false;
-  double _currentTime = 0.0;
-  double _duration = 0.0;
-  final double _bufferedTime = 0.0;
-  double _speed = 1.0;
   double _volume = 1.0;
   double _prevVolume = 1.0;
   int _cacheCount = 0;
 
-  StreamSubscription<PlaybackProgress>? _progressSub;
+  SleepTimerOption _sleepTimerOption = SleepTimerOption.off;
+  Timer? _sleepCountdownTimer;
+  Duration? _sleepTimerRemaining;
+
+  StreamSubscription<PlaybackState>? _orchestratorSub;
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
   @override
@@ -83,18 +75,26 @@ class _HomeScreenState extends State<HomeScreen> {
     _modelManager = widget.modelManager ?? const OfflineModelManagerService();
     _audioPlayer = widget.audioPlayer ?? createPlatformAudioPlayer();
 
-    _loadBookUseCase = ParseAndLoadBookUseCase(bookRepo: _bookRepo, parser: _parser);
+    _loadBookUseCase =
+        ParseAndLoadBookUseCase(bookRepo: _bookRepo, parser: _parser);
     _cacheUseCase = ManageAudioCacheUseCase(cacheRepo: _cacheRepo);
     _modelUseCase = ManageOfflineModelUseCase(modelManager: _modelManager);
-    _streamPlayUseCase = StreamAndPlayChunkUseCase(audioPlayer: _audioPlayer, audioCache: _cacheRepo);
-    _prefetchUseCase = SlidingWindowPrefetchUseCase(audioCache: _cacheRepo, audioPlayer: _audioPlayer);
+
+    _orchestrator = PlaybackOrchestrator(
+      player: _audioPlayer,
+      ttsResolver: (settings) =>
+          widget.ttsService ?? TTSClientFactory.create(settings),
+      cacheRepo: _cacheRepo,
+    );
 
     _initApp();
   }
 
   @override
   void dispose() {
-    _progressSub?.cancel();
+    _sleepCountdownTimer?.cancel();
+    _orchestratorSub?.cancel();
+    _orchestrator.dispose();
     _audioPlayer.dispose();
     super.dispose();
   }
@@ -103,9 +103,59 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() => _isLoading = true);
     try {
       _settings = await _bookRepo.getSettings();
-      _speed = _settings.speed;
 
-      _progressSub = _audioPlayer.progressStream.listen(_onProgressUpdate);
+      _orchestratorSub = _orchestrator.stateStream.listen((state) {
+        if (!mounted) return;
+        final prevChunk = _playbackState.chunkIndex;
+        final prevChapter = _playbackState.chapterIndex;
+        final prevStatus = _playbackState.status;
+
+        setState(() {
+          _playbackState = state;
+        });
+
+        // Persist progress when active chunk/chapter changes, or on pause/finished
+        if (_currentBook != null &&
+            (state.chunkIndex != prevChunk ||
+                state.chapterIndex != prevChapter ||
+                (state.status == PlaybackStatus.paused &&
+                    prevStatus != PlaybackStatus.paused) ||
+                state.status == PlaybackStatus.finished)) {
+          _bookRepo.saveProgress(
+            _currentBook!.id,
+            PlaybackProgress(
+              chapterIndex: state.chapterIndex,
+              chunkIndex: state.chunkIndex,
+              currentTime: state.playedSeconds,
+              duration: state.totalDuration,
+              isPlaying: state.status == PlaybackStatus.playing,
+              isLoading: state.status == PlaybackStatus.buffering,
+              autoNext: state.autoNext,
+              chunkStatuses: state.chunkStatuses,
+            ),
+          );
+        }
+
+        // Check if sleep timer for End of Chapter should trigger
+        if (_sleepTimerOption == SleepTimerOption.endOfChapter &&
+            (state.chapterIndex != prevChapter ||
+                state.status == PlaybackStatus.finished)) {
+          _handleSleepTimerFired();
+        }
+
+        // Display playback error if any
+        if (state.status == PlaybackStatus.error &&
+            prevStatus != PlaybackStatus.error &&
+            state.errorMessage != null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Lỗi phát âm thanh: ${state.errorMessage}'),
+              backgroundColor: Colors.red,
+              duration: const Duration(seconds: 4),
+            ),
+          );
+        }
+      });
 
       final books = await _bookRepo.getBooks();
       if (books.isNotEmpty) {
@@ -115,9 +165,14 @@ class _HomeScreenState extends State<HomeScreen> {
           setState(() {
             _currentBook = lastBook;
             if (progress != null) {
-              _currentChapterIndex = progress.chapterIndex.clamp(0, lastBook.chapters.length - 1);
-              _currentChunkIndex = progress.chunkIndex;
-              _autoNext = progress.autoNext;
+              final chIdx = progress.chapterIndex
+                  .clamp(0, lastBook.chapters.length - 1);
+              _playbackState = _playbackState.copyWith(
+                chapterIndex: chIdx,
+                chunkIndex: progress.chunkIndex,
+                autoNext: progress.autoNext,
+              );
+              _orchestrator.setAutoNext(progress.autoNext);
             }
           });
         }
@@ -144,59 +199,51 @@ class _HomeScreenState extends State<HomeScreen> {
       final isDownloaded = await _modelManager.isModelDownloaded();
       final isInit = await _modelManager.isEngineInitialized();
       if (isDownloaded && !isInit) {
-        debugPrint('[HomeScreen] Auto-initializing on-device VieNeu-TTS engine...');
+        debugPrint(
+            '[HomeScreen] Auto-initializing on-device VieNeu-TTS engine...');
         await _modelUseCase.initializeEngine(threads: _settings.threads);
-        debugPrint('[HomeScreen] On-device VieNeu-TTS engine initialized successfully.');
+        debugPrint(
+            '[HomeScreen] On-device VieNeu-TTS engine initialized successfully.');
       }
     } catch (e) {
       debugPrint('[HomeScreen] Auto-init offline engine error: $e');
     }
   }
 
-  void _onProgressUpdate(PlaybackProgress progress) {
-    if (!mounted) return;
-    final wasPlaying = _isPlaying;
-    setState(() {
-      _isPlaying = progress.isPlaying;
-      _currentTime = progress.currentTime;
-      _duration = progress.duration;
-      _currentChapterIndex = progress.chapterIndex;
-      _currentChunkIndex = progress.chunkIndex;
-      _chunkStatuses[_currentChunkIndex] = _isPlaying ? ChunkStatus.playing : ChunkStatus.ready;
-    });
-
-    if (_currentBook != null) {
-      _bookRepo.saveProgress(
-        _currentBook!.id,
-        PlaybackProgress(
-          chapterIndex: _currentChapterIndex,
-          chunkIndex: _currentChunkIndex,
-          currentTime: _currentTime,
-          duration: _duration,
-          isPlaying: _isPlaying,
-          isLoading: _bufferingChunk != null,
-          autoNext: _autoNext,
-          chunkStatuses: Map.unmodifiable(_chunkStatuses),
-        ),
-      );
+  Future<bool> _ensureOfflineReady() async {
+    if (kIsWeb ||
+        widget.ttsService != null ||
+        _settings.ttsMode != TtsMode.offline) {
+      return true;
     }
-
-    // Auto-advance to next chunk when current chunk finishes
-    if (!_isUserPaused &&
-        _autoNext &&
-        wasPlaying &&
-        !progress.isPlaying &&
-        progress.duration > 0 &&
-        progress.currentTime >= progress.duration - 0.3) {
-      if (!_isAutoAdvancing) {
-        _isAutoAdvancing = true;
-        Future.microtask(() {
-          if (mounted && _autoNext && !_isUserPaused) {
-            _playNextChunk();
+    try {
+      final isInit = await _modelManager.isEngineInitialized();
+      if (!isInit) {
+        final isDownloaded = await _modelManager.isModelDownloaded();
+        if (isDownloaded) {
+          debugPrint(
+              '[HomeScreen] Initializing offline engine before playback...');
+          await _modelUseCase.initializeEngine(threads: _settings.threads);
+          return true;
+        } else {
+          if (mounted) {
+            _openModelDownload();
           }
-          _isAutoAdvancing = false;
-        });
+          return false;
+        }
       }
+      return true;
+    } catch (e) {
+      debugPrint('[HomeScreen] _ensureOfflineReady error: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Lỗi khởi tạo mô hình TTS: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+      return false;
     }
   }
 
@@ -215,13 +262,12 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       final byteData = await rootBundle.load('assets/sample-book.epub');
       final bytes = byteData.buffer.asUint8List();
-      final book = await _loadBookUseCase.execute(bytes, fileName: 'sample-book.epub');
+      final book =
+          await _loadBookUseCase.execute(bytes, fileName: 'sample-book.epub');
       if (mounted) {
         setState(() {
           _currentBook = book;
-          _currentChapterIndex = 0;
-          _currentChunkIndex = 0;
-          _chunkStatuses.clear();
+          _playbackState = PlaybackState.initial();
         });
       }
     } catch (e) {
@@ -235,13 +281,12 @@ class _HomeScreenState extends State<HomeScreen> {
     if (file.bytes == null) return;
     setState(() => _isParsing = true);
     try {
-      final book = await _loadBookUseCase.execute(file.bytes!, fileName: file.name);
+      final book =
+          await _loadBookUseCase.execute(file.bytes!, fileName: file.name);
       if (mounted) {
         setState(() {
           _currentBook = book;
-          _currentChapterIndex = 0;
-          _currentChunkIndex = 0;
-          _chunkStatuses.clear();
+          _playbackState = PlaybackState.initial();
         });
         await _refreshCacheCount();
       }
@@ -256,183 +301,73 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _handleSelectChapter(int index) {
-    if (_currentBook == null || index < 0 || index >= _currentBook!.chapters.length) return;
-    final shouldPlay = _isPlaying;
-    _audioPlayer.pause();
-    setState(() {
-      _currentChapterIndex = index;
-      _currentChunkIndex = 0;
-      _currentTime = 0.0;
-      _duration = 0.0;
-      _chunkStatuses.clear();
-    });
+  Future<void> _handleSelectChapter(int index) async {
+    HapticFeedback.selectionClick();
+    if (_currentBook == null ||
+        index < 0 ||
+        index >= _currentBook!.chapters.length) {
+      return;
+    }
+    final shouldPlay = _playbackState.status.isPlaying;
     if (shouldPlay) {
-      _playChunk(index, 0);
+      if (await _ensureOfflineReady()) {
+        await _orchestrator.play(_currentBook!, index, 0, _settings);
+      }
+    } else {
+      await _orchestrator.seekToChunk(index, 0);
     }
   }
 
-  Future<void> _playChunk(int chapterIndex, int chunkIndex) async {
-    if (_currentBook == null) return;
-    final chapter = _currentBook!.chapters[chapterIndex];
-    if (chunkIndex < 0 || chunkIndex >= chapter.chunks.length) return;
-
-    // Ensure on-device TTS engine is initialized if in offline mode
-    if (!kIsWeb && widget.ttsService == null && _settings.ttsMode == TtsMode.offline) {
-      final isInit = await _modelManager.isEngineInitialized();
-      if (!isInit) {
-        final isDownloaded = await _modelManager.isModelDownloaded();
-        if (isDownloaded) {
-          debugPrint('[HomeScreen] Initializing offline engine before playback...');
-          await _modelUseCase.initializeEngine(threads: _settings.threads);
-        } else {
-          if (mounted) {
-            _openModelDownload();
-          }
-          return;
-        }
-      }
-    }
-
-    _isUserPaused = false;
-    final chunk = chapter.chunks[chunkIndex];
-    final ttsService = widget.ttsService ?? TTSClientFactory.create(_settings);
-
-    debugPrint('[HomeScreen] _playChunk chapter: $chapterIndex, chunk: $chunkIndex, mode: ${_settings.ttsMode}, endpoint: ${_settings.endpoint}');
-
-    setState(() {
-      _currentChapterIndex = chapterIndex;
-      _currentChunkIndex = chunkIndex;
-      _chunkStatuses[chunkIndex] = ChunkStatus.loading;
-      _bufferingChunk = (chapterIndex: chapterIndex, chunkIndex: chunkIndex);
-    });
-
-    try {
-      await _streamPlayUseCase.execute(StreamAndPlayParams(
-        text: chunk.text,
-        settings: _settings,
-        bookId: _currentBook!.id,
-        chapterIndex: chapterIndex,
-        chunkIndex: chunkIndex,
-        isParagraphEnd: chunk.isParagraphEnd,
-        isLastChunk: chunkIndex == chapter.chunks.length - 1,
-        ttsService: ttsService,
-        onFirstData: () {
-          if (mounted) {
-            setState(() {
-              _chunkStatuses[chunkIndex] = ChunkStatus.playing;
-              _bufferingChunk = null;
-            });
-          }
-        },
-      ));
-
-      // Trigger prefetch in the background
-      _triggerPrefetch(chapterIndex, chunkIndex);
-    } catch (e, st) {
-      debugPrint('[HomeScreen] _playChunk ERROR: $e\n$st');
-      if (mounted) {
-        setState(() {
-          _chunkStatuses[chunkIndex] = ChunkStatus.error;
-          _bufferingChunk = null;
-          _isPlaying = false;
-        });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Lỗi phát âm thanh: $e')),
+  Future<void> _handleTogglePlayPause() async {
+    HapticFeedback.lightImpact();
+    if (_playbackState.status.isPlaying) {
+      await _orchestrator.pause();
+    } else if (_playbackState.status.isPaused) {
+      await _orchestrator.resume();
+    } else if (_currentBook != null && _currentBook!.chapters.isNotEmpty) {
+      if (await _ensureOfflineReady()) {
+        await _orchestrator.play(
+          _currentBook!,
+          _playbackState.chapterIndex,
+          _playbackState.chunkIndex,
+          _settings,
         );
       }
     }
   }
 
-  void _playNextChunk() {
-    if (_currentBook == null) return;
-    final currentChapter = _currentBook!.chapters[_currentChapterIndex];
-    if (_currentChunkIndex + 1 < currentChapter.chunks.length) {
-      _playChunk(_currentChapterIndex, _currentChunkIndex + 1);
-    } else if (_autoNext && _currentChapterIndex + 1 < _currentBook!.chapters.length) {
-      _playChunk(_currentChapterIndex + 1, 0);
-    } else {
-      setState(() {
-        _isPlaying = false;
-        _chunkStatuses[_currentChunkIndex] = ChunkStatus.ready;
-      });
-      _audioPlayer.stop();
-    }
-  }
-
-  void _playPrevChunk() {
-    if (_currentBook == null) return;
-    if (_currentChunkIndex > 0) {
-      _playChunk(_currentChapterIndex, _currentChunkIndex - 1);
-    } else if (_currentChapterIndex > 0) {
-      final prevChapter = _currentBook!.chapters[_currentChapterIndex - 1];
-      final lastChunkIndex = prevChapter.chunks.isNotEmpty ? prevChapter.chunks.length - 1 : 0;
-      _playChunk(_currentChapterIndex - 1, lastChunkIndex);
-    }
-  }
-
-  void _triggerPrefetch(int chapterIndex, int chunkIndex) {
-    if (_currentBook == null || !_settings.enablePrefetch) return;
-    final ttsService = widget.ttsService ?? TTSClientFactory.create(_settings);
-
-    _prefetchUseCase.execute(
-      book: _currentBook!,
-      currentChapterIndex: chapterIndex,
-      currentChunkIndex: chunkIndex,
-      settings: _settings,
-      ttsService: ttsService,
-    ).then((count) {
-      if (count > 0 && mounted) {
-        _refreshCacheCount();
-      }
-    });
-  }
-
-  void _handleTogglePlayPause() {
-    if (_isPlaying) {
-      _isUserPaused = true;
-      _audioPlayer.pause();
-    } else {
-      _isUserPaused = false;
-      if (_audioPlayer.currentProgress.duration > 0 &&
-          _audioPlayer.currentProgress.currentTime < _audioPlayer.currentProgress.duration) {
-        _audioPlayer.play();
-      } else if (_currentBook != null && _currentBook!.chapters.isNotEmpty) {
-        _playChunk(_currentChapterIndex, _currentChunkIndex);
-      }
-    }
-  }
-
   void _handleToggleAutoNext() {
-    setState(() => _autoNext = !_autoNext);
+    _orchestrator.setAutoNext(!_playbackState.autoNext);
   }
 
   void _handleSkipRelative(double seconds) {
-    final target = (_currentTime + seconds).clamp(0.0, _duration);
-    _audioPlayer.seek(target);
+    final target = (_playbackState.playedSeconds + seconds)
+        .clamp(0.0, _playbackState.totalDuration);
+    _orchestrator.seekToTime(target);
   }
 
   void _handleSeek(double seconds) {
-    _audioPlayer.seek(seconds);
+    _orchestrator.seekToTime(seconds);
   }
 
   void _handlePrevChapter() {
-    if (_currentChapterIndex > 0) {
-      _handleSelectChapter(_currentChapterIndex - 1);
+    if (_playbackState.chapterIndex > 0) {
+      _handleSelectChapter(_playbackState.chapterIndex - 1);
     }
   }
 
   void _handleNextChapter() {
-    if (_currentBook != null && _currentChapterIndex < _currentBook!.chapters.length - 1) {
-      _handleSelectChapter(_currentChapterIndex + 1);
+    if (_currentBook != null &&
+        _playbackState.chapterIndex < _currentBook!.chapters.length - 1) {
+      _handleSelectChapter(_playbackState.chapterIndex + 1);
     }
   }
 
   void _handleChangeSpeed(double speed) {
-    setState(() => _speed = speed);
-    _audioPlayer.setSpeed(speed);
+    _orchestrator.setSpeed(speed);
     _settings = _settings.copyWith(speed: speed);
     _bookRepo.saveSettings(_settings);
+    setState(() {});
   }
 
   void _handleChangeVolume(double volume) {
@@ -456,10 +391,9 @@ class _HomeScreenState extends State<HomeScreen> {
       onSave: (updated) {
         setState(() {
           _settings = updated;
-          _speed = updated.speed;
         });
         _bookRepo.saveSettings(updated);
-        _audioPlayer.setSpeed(updated.speed);
+        _orchestrator.setSpeed(updated.speed);
         if (!kIsWeb && updated.ttsMode == TtsMode.offline) {
           _autoInitOfflineModel();
         }
@@ -485,11 +419,144 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Future<void> _handleSelectBook(EpubBook book) async {
+    if (_currentBook?.id == book.id) return;
+    if (_playbackState.status.isPlaying) {
+      await _orchestrator.stop();
+    }
+    final progress = await _bookRepo.getLastProgress(book.id);
+    if (!mounted) return;
+    setState(() {
+      _currentBook = book;
+      if (progress != null) {
+        final chIdx = progress.chapterIndex.clamp(0, book.chapters.length - 1);
+        _playbackState = _playbackState.copyWith(
+          chapterIndex: chIdx,
+          chunkIndex: progress.chunkIndex,
+          autoNext: progress.autoNext,
+          status: PlaybackStatus.idle,
+          playedSeconds: progress.currentTime,
+        );
+        _orchestrator.setAutoNext(progress.autoNext);
+      } else {
+        _playbackState = PlaybackState.initial();
+      }
+    });
+    await _refreshCacheCount();
+  }
+
+  void _openBookshelf() {
+    BookshelfModal.show(
+      context,
+      bookRepo: _bookRepo,
+      currentBookId: _currentBook?.id,
+      onSelectBook: _handleSelectBook,
+      onUploadFile: _handleUploadFile,
+      onLoadSample: _loadSampleBook,
+      onBookDeleted: () async {
+        final books = await _bookRepo.getBooks();
+        if (books.isEmpty) {
+          await _loadSampleBook();
+        } else if (_currentBook != null && !books.any((b) => b.id == _currentBook!.id)) {
+          await _handleSelectBook(books.first);
+        }
+      },
+    );
+  }
+
+  void _setSleepTimer(SleepTimerOption option) {
+    _sleepCountdownTimer?.cancel();
+    setState(() {
+      _sleepTimerOption = option;
+      _sleepTimerRemaining = option.duration;
+    });
+
+    if (option.duration != null) {
+      _sleepCountdownTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+        if (!mounted || _sleepTimerRemaining == null) {
+          t.cancel();
+          return;
+        }
+        final next = _sleepTimerRemaining! - const Duration(seconds: 1);
+        if (next.inSeconds <= 0) {
+          t.cancel();
+          _handleSleepTimerFired();
+        } else {
+          setState(() => _sleepTimerRemaining = next);
+        }
+      });
+    }
+
+    if (option != SleepTimerOption.off && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            option == SleepTimerOption.endOfChapter
+                ? '🌙 Đã đặt hẹn giờ: Dừng sau khi hết chương hiện tại.'
+                : '🌙 Đã đặt hẹn giờ dừng phát sau ${option.label}.',
+          ),
+          duration: const Duration(seconds: 2),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+  }
+
+  void _handleSleepTimerFired() {
+    _sleepCountdownTimer?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _sleepTimerOption = SleepTimerOption.off;
+      _sleepTimerRemaining = null;
+    });
+    _orchestrator.pause();
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('🌙 Hẹn giờ ngủ: Đã tự động tạm dừng phát sách nói.'),
+        duration: Duration(seconds: 4),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
+  void _openSleepTimer() {
+    SleepTimerModal.show(
+      context,
+      currentOption: _sleepTimerOption,
+      remainingTime: _sleepTimerRemaining,
+      onSelectOption: _setSleepTimer,
+    );
+  }
+
+  void _openQuickVoice() {
+    QuickVoiceModal.show(
+      context,
+      currentVoice: _settings.voice,
+      onSelectVoice: (newVoice) {
+        setState(() {
+          _settings = _settings.copyWith(voice: newVoice);
+        });
+        _bookRepo.saveSettings(_settings);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Đã đổi giọng đọc sang: $newVoice'),
+            duration: const Duration(seconds: 2),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      },
+    );
+  }
+
+  void _openShortcuts() {
+    KeyboardShortcutsModal.show(context);
+  }
+
   @override
   Widget build(BuildContext context) {
     final currentChapter = (_currentBook != null &&
-            _currentChapterIndex < _currentBook!.chapters.length)
-        ? _currentBook!.chapters[_currentChapterIndex]
+            _playbackState.chapterIndex < _currentBook!.chapters.length)
+        ? _currentBook!.chapters[_playbackState.chapterIndex]
         : null;
 
     final screenWidth = MediaQuery.of(context).size.width;
@@ -502,10 +569,13 @@ class _HomeScreenState extends State<HomeScreen> {
       onVolumeUp: () => _handleChangeVolume((_volume + 0.1).clamp(0.0, 1.0)),
       onVolumeDown: () => _handleChangeVolume((_volume - 0.1).clamp(0.0, 1.0)),
       onToggleMute: _handleToggleMute,
-      onSpeedDown: () => _handleChangeSpeed((_speed - 0.25).clamp(0.5, 3.0)),
-      onSpeedUp: () => _handleChangeSpeed((_speed + 0.25).clamp(0.5, 3.0)),
-      onNextChunk: _playNextChunk,
-      onPrevChunk: _playPrevChunk,
+      onSpeedDown: () =>
+          _handleChangeSpeed((_settings.speed - 0.25).clamp(0.5, 3.0)),
+      onSpeedUp: () =>
+          _handleChangeSpeed((_settings.speed + 0.25).clamp(0.5, 3.0)),
+      onNextChunk: () => _orchestrator.skipNext(),
+      onPrevChunk: () => _orchestrator.skipPrev(),
+      onHelp: _openShortcuts,
       child: Scaffold(
         key: _scaffoldKey,
         drawer: !isDesktop
@@ -513,8 +583,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 child: SafeArea(
                   child: Sidebar(
                     book: _currentBook,
-                    currentChapterIndex: _currentChapterIndex,
-                    isPlaying: _isPlaying,
+                    currentChapterIndex: _playbackState.chapterIndex,
+                    isPlaying: _playbackState.status.isPlaying,
                     isParsing: _isParsing,
                     onSelectChapter: (idx) {
                       _handleSelectChapter(idx);
@@ -527,6 +597,10 @@ class _HomeScreenState extends State<HomeScreen> {
                     onLoadSample: () {
                       _loadSampleBook();
                       Navigator.of(context).pop();
+                    },
+                    onOpenBookshelf: () {
+                      Navigator.of(context).pop();
+                      _openBookshelf();
                     },
                     onClose: () => Navigator.of(context).pop(),
                   ),
@@ -544,6 +618,8 @@ class _HomeScreenState extends State<HomeScreen> {
               _scaffoldKey.currentState?.openDrawer();
             }
           },
+          onOpenBookshelf: _openBookshelf,
+          onOpenShortcuts: _openShortcuts,
           onOpenSettings: _openSettings,
           onOpenCache: _openCache,
         ),
@@ -556,31 +632,51 @@ class _HomeScreenState extends State<HomeScreen> {
                       width: 320,
                       child: Sidebar(
                         book: _currentBook,
-                        currentChapterIndex: _currentChapterIndex,
-                        isPlaying: _isPlaying,
+                        currentChapterIndex: _playbackState.chapterIndex,
+                        isPlaying: _playbackState.status.isPlaying,
                         isParsing: _isParsing,
                         onSelectChapter: _handleSelectChapter,
                         onUploadFile: _handleUploadFile,
                         onLoadSample: _loadSampleBook,
+                        onOpenBookshelf: _openBookshelf,
                         onClose: () => setState(() => _isSidebarOpen = false),
                       ),
                     ),
                   Expanded(
                     child: Reader(
                       book: _currentBook,
-                      currentChapterIndex: _currentChapterIndex,
-                      currentChunkIndex: _currentChunkIndex,
-                      chunkStatuses: _chunkStatuses,
-                      isPlaying: _isPlaying,
-                      isLoading: _bufferingChunk != null,
-                      bufferingChunk: _bufferingChunk,
-                      onPlayChunk: (chapIdx, chunkIdx) {
-                        if (chapIdx == _currentChapterIndex &&
-                            chunkIdx == _currentChunkIndex &&
-                            _isPlaying) {
-                          _handleTogglePlayPause();
+                      currentChapterIndex: _playbackState.chapterIndex,
+                      currentChunkIndex: _playbackState.chunkIndex,
+                      chunkStatuses: _playbackState.chunkStatuses,
+                      isPlaying: _playbackState.status.isPlaying,
+                      isLoading: _playbackState.status.isBuffering,
+                      bufferingChunk: _playbackState.bufferingChunk,
+                      onPlayChunk: (chapIdx, chunkIdx) async {
+                        if (chapIdx == _playbackState.chapterIndex &&
+                            chunkIdx == _playbackState.chunkIndex) {
+                          if (_playbackState.status.isPlaying) {
+                            await _orchestrator.pause();
+                          } else if (_playbackState.status.isPaused) {
+                            await _orchestrator.resume();
+                          } else {
+                            if (await _ensureOfflineReady()) {
+                              await _orchestrator.play(
+                                _currentBook!,
+                                chapIdx,
+                                chunkIdx,
+                                _settings,
+                              );
+                            }
+                          }
                         } else {
-                          _playChunk(chapIdx, chunkIdx);
+                          if (await _ensureOfflineReady()) {
+                            await _orchestrator.play(
+                              _currentBook!,
+                              chapIdx,
+                              chunkIdx,
+                              _settings,
+                            );
+                          }
                         }
                       },
                     ),
@@ -589,17 +685,22 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
         bottomNavigationBar: AudioPlayerBar(
           currentChapterTitle: currentChapter?.title ?? 'Chưa chọn chương',
-          currentChunkIndex: _currentChunkIndex,
+          currentChunkIndex: _playbackState.chunkIndex,
           totalChunks: currentChapter?.chunks.length ?? 0,
-          currentTime: _currentTime,
-          duration: _duration,
-          bufferedTime: _bufferedTime,
-          isPlaying: _isPlaying,
-          isLoading: _bufferingChunk != null,
-          autoNext: _autoNext,
-          speed: _speed,
+          currentTime: _playbackState.playedSeconds,
+          duration: _playbackState.totalDuration,
+          bufferedTime:
+              _playbackState.playedSeconds + _playbackState.runwaySeconds,
+          isPlaying: _playbackState.status.isPlaying,
+          isLoading: _playbackState.status.isBuffering,
+          autoNext: _playbackState.autoNext,
+          speed: _settings.speed,
           volume: _volume,
           voice: _settings.voice,
+          sleepTimerOption: _sleepTimerOption,
+          sleepTimerRemaining: _sleepTimerRemaining,
+          onOpenSleepTimer: _openSleepTimer,
+          onOpenQuickVoice: _openQuickVoice,
           onOpenSettings: _openSettings,
           onTogglePlayPause: _handleTogglePlayPause,
           onPrevChapter: _handlePrevChapter,

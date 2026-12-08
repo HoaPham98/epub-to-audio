@@ -1,9 +1,13 @@
 export 'audio_player_bar.dart';
+export 'bookshelf_modal.dart';
 export 'cache_modal.dart';
 export 'desktop_shortcuts_wrapper.dart';
 export 'full_player_sheet.dart';
 export 'header.dart';
+export 'keyboard_shortcuts_modal.dart';
 export 'offline_model_download_modal.dart';
+export 'quick_voice_modal.dart';
 export 'reader.dart';
 export 'settings_modal.dart';
 export 'sidebar.dart';
+export 'sleep_timer_modal.dart';

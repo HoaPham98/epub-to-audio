@@ -6,6 +6,8 @@ class Header extends StatelessWidget implements PreferredSizeWidget {
   final VoidCallback onOpenSettings;
   final VoidCallback onOpenCache;
   final VoidCallback onToggleSidebar;
+  final VoidCallback? onOpenBookshelf;
+  final VoidCallback? onOpenShortcuts;
   final bool isSidebarOpen;
   final int cacheCount;
 
@@ -15,6 +17,8 @@ class Header extends StatelessWidget implements PreferredSizeWidget {
     required this.onOpenSettings,
     required this.onOpenCache,
     required this.onToggleSidebar,
+    this.onOpenBookshelf,
+    this.onOpenShortcuts,
     this.isSidebarOpen = false,
     this.cacheCount = 0,
   });
@@ -138,6 +142,12 @@ class Header extends StatelessWidget implements PreferredSizeWidget {
 
           // Right: Actions
           if (isMobile) ...[
+            if (onOpenBookshelf != null)
+              IconButton(
+                icon: const Icon(Icons.auto_stories_outlined, size: 20),
+                tooltip: 'Tủ sách',
+                onPressed: onOpenBookshelf,
+              ),
             IconButton(
               icon: Badge.count(
                 count: cacheCount,
@@ -154,6 +164,20 @@ class Header extends StatelessWidget implements PreferredSizeWidget {
               onPressed: onOpenSettings,
             ),
           ] else ...[
+            if (onOpenBookshelf != null) ...[
+              OutlinedButton.icon(
+                icon: const Icon(Icons.auto_stories_rounded, size: 15),
+                label: const Text('Tủ sách', style: TextStyle(fontSize: 12)),
+                onPressed: onOpenBookshelf,
+                style: OutlinedButton.styleFrom(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                ),
+              ),
+              const SizedBox(width: 8),
+            ],
             OutlinedButton.icon(
               icon: const Icon(Icons.storage, size: 15),
               label: Row(
@@ -202,6 +226,14 @@ class Header extends StatelessWidget implements PreferredSizeWidget {
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               ),
             ),
+            if (onOpenShortcuts != null) ...[
+              const SizedBox(width: 6),
+              IconButton(
+                icon: const Icon(Icons.keyboard_outlined, size: 20),
+                tooltip: 'Phím tắt bàn phím [?]',
+                onPressed: onOpenShortcuts,
+              ),
+            ],
           ],
         ],
       ),

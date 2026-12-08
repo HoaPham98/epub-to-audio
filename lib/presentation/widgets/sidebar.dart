@@ -11,6 +11,7 @@ class Sidebar extends StatefulWidget {
   final Function(int chapterIndex) onSelectChapter;
   final Function(PlatformFile file) onUploadFile;
   final VoidCallback? onLoadSample;
+  final VoidCallback? onOpenBookshelf;
   final VoidCallback onClose;
 
   const Sidebar({
@@ -22,6 +23,7 @@ class Sidebar extends StatefulWidget {
     required this.onSelectChapter,
     required this.onUploadFile,
     this.onLoadSample,
+    this.onOpenBookshelf,
     required this.onClose,
   });
 
@@ -233,14 +235,36 @@ class _SidebarState extends State<Sidebar> {
                         ],
                       ),
                       const SizedBox(height: 8),
-                      OutlinedButton.icon(
-                        icon: const Icon(Icons.upload, size: 13),
-                        label: const Text('Đổi sách EPUB khác',
-                            style: TextStyle(fontSize: 11)),
-                        onPressed: _handlePickFile,
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size.fromHeight(32),
-                        ),
+                      Row(
+                        children: [
+                          if (widget.onOpenBookshelf != null) ...[
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                icon: const Icon(Icons.auto_stories, size: 13),
+                                label: const Text('Tủ sách',
+                                    style: TextStyle(fontSize: 11)),
+                                onPressed: widget.onOpenBookshelf,
+                                style: OutlinedButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                                  minimumSize: const Size.fromHeight(32),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                          ],
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              icon: const Icon(Icons.upload, size: 13),
+                              label: const Text('Thêm EPUB',
+                                  style: TextStyle(fontSize: 11)),
+                              onPressed: _handlePickFile,
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(horizontal: 4),
+                                minimumSize: const Size.fromHeight(32),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),

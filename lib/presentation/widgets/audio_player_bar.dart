@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'full_player_sheet.dart';
+import 'sleep_timer_modal.dart';
 
 class AudioPlayerBar extends StatelessWidget {
   final String currentChapterTitle;
@@ -23,6 +24,10 @@ class AudioPlayerBar extends StatelessWidget {
   final Function(double volume) onChangeVolume;
   final String voice;
   final VoidCallback? onOpenSettings;
+  final SleepTimerOption sleepTimerOption;
+  final Duration? sleepTimerRemaining;
+  final VoidCallback? onOpenSleepTimer;
+  final VoidCallback? onOpenQuickVoice;
 
   const AudioPlayerBar({
     super.key,
@@ -39,6 +44,10 @@ class AudioPlayerBar extends StatelessWidget {
     this.volume = 1.0,
     this.voice = '',
     this.onOpenSettings,
+    this.sleepTimerOption = SleepTimerOption.off,
+    this.sleepTimerRemaining,
+    this.onOpenSleepTimer,
+    this.onOpenQuickVoice,
     required this.onTogglePlayPause,
     required this.onPrevChapter,
     required this.onNextChapter,
@@ -80,6 +89,10 @@ class AudioPlayerBar extends StatelessWidget {
       volume: volume,
       voice: voice,
       onOpenSettings: onOpenSettings,
+      sleepTimerOption: sleepTimerOption,
+      sleepTimerRemaining: sleepTimerRemaining,
+      onOpenSleepTimer: onOpenSleepTimer,
+      onOpenQuickVoice: onOpenQuickVoice,
       onTogglePlayPause: onTogglePlayPause,
       onPrevChapter: onPrevChapter,
       onNextChapter: onNextChapter,
@@ -185,7 +198,7 @@ class AudioPlayerBar extends StatelessWidget {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              'Đoạn ${currentChunkIndex + 1}/${totalChunks > 0 ? totalChunks : 1}${voice.isNotEmpty ? " • $voice" : ""} • ${_formatTime(currentTime)} / ${_formatTime(duration)}',
+                              'Đoạn ${currentChunkIndex + 1}/${totalChunks > 0 ? totalChunks : 1}${voice.isNotEmpty ? " • $voice" : ""}${sleepTimerOption != SleepTimerOption.off ? " • 🌙" : ""} • ${_formatTime(currentTime)} / ${_formatTime(duration)}',
                               style: const TextStyle(fontSize: 11, color: Colors.grey),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
@@ -199,15 +212,15 @@ class AudioPlayerBar extends StatelessWidget {
                   // Touch Controls: -10s, Play/Pause, +10s, Speed
                   IconButton(
                     icon: const Icon(Icons.replay_10_rounded, size: 22),
-                    padding: const EdgeInsets.all(6),
-                    constraints: const BoxConstraints(),
+                    padding: const EdgeInsets.all(8),
+                    constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
                     tooltip: 'Lùi 10s',
-                    onPressed: () => onSkipRelative(-10),
+                    onPressed: onSkipRelative(-10),
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 4),
                   Container(
-                    width: 38,
-                    height: 38,
+                    width: 44,
+                    height: 44,
                     decoration: const BoxDecoration(
                       color: Colors.indigo,
                       shape: BoxShape.circle,
@@ -216,8 +229,8 @@ class AudioPlayerBar extends StatelessWidget {
                       icon: isLoading
                           ? const ExcludeSemantics(
                               child: SizedBox(
-                                width: 18,
-                                height: 18,
+                                width: 20,
+                                height: 20,
                                 child: CircularProgressIndicator(
                                   strokeWidth: 2,
                                   color: Colors.white,
@@ -226,27 +239,27 @@ class AudioPlayerBar extends StatelessWidget {
                             )
                           : Icon(
                               isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                              size: 22,
+                              size: 24,
                               color: Colors.white,
                             ),
                       tooltip: isPlaying ? 'Tạm dừng' : 'Phát',
                       onPressed: onTogglePlayPause,
                     ),
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 4),
                   IconButton(
                     icon: const Icon(Icons.forward_10_rounded, size: 22),
-                    padding: const EdgeInsets.all(6),
-                    constraints: const BoxConstraints(),
+                    padding: const EdgeInsets.all(8),
+                    constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
                     tooltip: 'Tua 10s',
                     onPressed: () => onSkipRelative(10),
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 4),
                   InkWell(
                     onTap: _cycleSpeed,
                     borderRadius: BorderRadius.circular(6),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                       decoration: BoxDecoration(
                         color: isDark ? const Color(0xFF27272A) : const Color(0xFFF4F4F5),
                         borderRadius: BorderRadius.circular(6),
@@ -330,7 +343,7 @@ class AudioPlayerBar extends StatelessWidget {
                         ),
                         if (voice.isNotEmpty)
                           InkWell(
-                            onTap: onOpenSettings,
+                            onTap: onOpenQuickVoice ?? onOpenSettings,
                             borderRadius: BorderRadius.circular(4),
                             child: Container(
                               padding: const EdgeInsets.symmetric(
@@ -545,6 +558,24 @@ class AudioPlayerBar extends StatelessWidget {
               minimumSize: Size.zero,
             ),
           ),
+          if (onOpenSleepTimer != null) ...[
+            const SizedBox(width: 6),
+            IconButton(
+              icon: Icon(
+                Icons.bedtime_rounded,
+                size: 18,
+                color: sleepTimerOption != SleepTimerOption.off
+                    ? Colors.amber
+                    : Colors.grey,
+              ),
+              tooltip: sleepTimerOption != SleepTimerOption.off
+                  ? (sleepTimerRemaining != null
+                      ? 'Hẹn giờ tắt: ${_formatTime(sleepTimerRemaining!.inSeconds.toDouble())}'
+                      : 'Hẹn giờ tắt: Hết chương')
+                  : 'Hẹn giờ tắt sách nói',
+              onPressed: onOpenSleepTimer,
+            ),
+          ],
           const SizedBox(width: 6),
           PopupMenuButton<double>(
             initialValue: speed,

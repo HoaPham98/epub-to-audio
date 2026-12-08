@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'sleep_timer_modal.dart';
 
 class FullPlayerSheet extends StatefulWidget {
   final String currentChapterTitle;
@@ -22,6 +23,10 @@ class FullPlayerSheet extends StatefulWidget {
   final Function(double volume) onChangeVolume;
   final String voice;
   final VoidCallback? onOpenSettings;
+  final SleepTimerOption sleepTimerOption;
+  final Duration? sleepTimerRemaining;
+  final VoidCallback? onOpenSleepTimer;
+  final VoidCallback? onOpenQuickVoice;
 
   const FullPlayerSheet({
     super.key,
@@ -38,6 +43,10 @@ class FullPlayerSheet extends StatefulWidget {
     this.volume = 1.0,
     this.voice = '',
     this.onOpenSettings,
+    this.sleepTimerOption = SleepTimerOption.off,
+    this.sleepTimerRemaining,
+    this.onOpenSleepTimer,
+    this.onOpenQuickVoice,
     required this.onTogglePlayPause,
     required this.onPrevChapter,
     required this.onNextChapter,
@@ -63,6 +72,10 @@ class FullPlayerSheet extends StatefulWidget {
     double volume = 1.0,
     String voice = '',
     VoidCallback? onOpenSettings,
+    SleepTimerOption sleepTimerOption = SleepTimerOption.off,
+    Duration? sleepTimerRemaining,
+    VoidCallback? onOpenSleepTimer,
+    VoidCallback? onOpenQuickVoice,
     required VoidCallback onTogglePlayPause,
     required VoidCallback onPrevChapter,
     required VoidCallback onNextChapter,
@@ -90,6 +103,10 @@ class FullPlayerSheet extends StatefulWidget {
         volume: volume,
         voice: voice,
         onOpenSettings: onOpenSettings,
+        sleepTimerOption: sleepTimerOption,
+        sleepTimerRemaining: sleepTimerRemaining,
+        onOpenSleepTimer: onOpenSleepTimer,
+        onOpenQuickVoice: onOpenQuickVoice,
         onTogglePlayPause: onTogglePlayPause,
         onPrevChapter: onPrevChapter,
         onNextChapter: onNextChapter,
@@ -266,7 +283,11 @@ class _FullPlayerSheetState extends State<FullPlayerSheet> {
                     InkWell(
                       onTap: () {
                         Navigator.of(context).pop();
-                        widget.onOpenSettings?.call();
+                        if (widget.onOpenQuickVoice != null) {
+                          widget.onOpenQuickVoice!();
+                        } else {
+                          widget.onOpenSettings?.call();
+                        }
                       },
                       borderRadius: BorderRadius.circular(12),
                       child: Container(
@@ -505,6 +526,60 @@ class _FullPlayerSheetState extends State<FullPlayerSheet> {
                                   fontSize: 12,
                                   fontWeight: FontWeight.bold,
                                   color: widget.autoNext ? Colors.indigo : null,
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: InkWell(
+                      onTap: () {
+                        Navigator.of(context).pop();
+                        widget.onOpenSleepTimer?.call();
+                      },
+                      borderRadius: BorderRadius.circular(8),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: widget.sleepTimerOption != SleepTimerOption.off
+                              ? Colors.amber.withValues(alpha: 0.15)
+                              : (isDark ? const Color(0xFF27272A) : const Color(0xFFF4F4F5)),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: widget.sleepTimerOption != SleepTimerOption.off
+                                ? Colors.amber
+                                : (isDark ? const Color(0xFF3F3F46) : const Color(0xFFE4E4E7)),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.bedtime_rounded,
+                              size: 16,
+                              color: widget.sleepTimerOption != SleepTimerOption.off
+                                  ? Colors.amber
+                                  : Colors.grey,
+                            ),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                widget.sleepTimerOption != SleepTimerOption.off
+                                    ? (widget.sleepTimerRemaining != null
+                                        ? _formatTime(widget.sleepTimerRemaining!.inSeconds.toDouble())
+                                        : 'Hết chương')
+                                    : 'Hẹn giờ tắt',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: widget.sleepTimerOption != SleepTimerOption.off
+                                      ? Colors.amber
+                                      : null,
                                 ),
                                 overflow: TextOverflow.ellipsis,
                               ),
